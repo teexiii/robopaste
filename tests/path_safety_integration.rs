@@ -5,6 +5,7 @@ mod common;
 use std::path::PathBuf;
 
 use common::{make_junction, Scratch};
+use robopaste::paste_plan::Source;
 use robopaste::path_safety::check_sources_and_destination;
 
 fn check(src: &PathBuf, dest: &PathBuf) -> bool {
@@ -98,11 +99,33 @@ fn missing_source_or_destination_is_refused() {
 }
 
 #[test]
-fn plain_file_as_source_is_refused() {
+fn plain_file_is_allowed_and_classified_next_to_a_folder() {
     let s = Scratch::new("filesrc");
-    let f = s.file("f.txt", "x");
+    let f = s.file("a/f.txt", "x");
+    let d = s.dir("a/F");
     let dest = s.dir("dest");
+    let got = check_sources_and_destination(&[d.clone(), f.clone()], &dest).unwrap();
+    assert_eq!(got, vec![Source::folder(d), Source::file(f)]);
+}
+
+#[test]
+fn file_pasted_into_its_own_parent_is_refused() {
+    let s = Scratch::new("fileparent");
+    let f = s.file("a/f.txt", "x");
+    assert!(!check(&f, &s.0.join("a")));
+}
+
+#[test]
+fn file_whose_target_name_is_an_existing_folder_is_refused() {
+    let s = Scratch::new("filekind");
+    let f = s.file("a/f.txt", "x");
+    let dest = s.dir("dest");
+    s.dir("dest/f.txt");
     assert!(!check(&f, &dest));
+    // And the other way round: a folder onto an existing file.
+    let d = s.dir("a/G");
+    s.file("dest/G", "x");
+    assert!(!check(&d, &dest));
 }
 
 /// Probe for network drives (X:, Y:, Z:): opt in with ROBOPASTE_PROBE_DIR.

@@ -17,6 +17,8 @@ use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use windows::core::PCWSTR;
+
+use crate::paste_plan::{Source, SourceKind};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
@@ -44,7 +46,7 @@ fn refuse<T>(msg: impl Into<String>) -> Result<T, Refusal> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity(u32, u32, u32);
 
-/// Open directory handle, closed on drop.
+/// Open file or directory handle, closed on drop.
 struct DirHandle(HANDLE);
 
 impl Drop for DirHandle {
@@ -114,8 +116,9 @@ fn has_reparse_attribute(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-/// `Ok` means robocopy may run for this source/destination combination.
-pub fn check_sources_and_destination(sources: &[PathBuf], dest_dir: &Path) -> Result<(), Refusal> {
+/// `Ok` means robocopy may run for this source/destination combination; it
+/// carries every source classified as folder or file, in clipboard order.
+pub fn check_sources_and_destination(sources: &[PathBuf], dest_dir: &Path) -> Result<Vec<Source>, Refusal> {
     if sources.is_empty() {
         return refuse("no sources");
     }
@@ -126,28 +129,39 @@ pub fn check_sources_and_destination(sources: &[PathBuf], dest_dir: &Path) -> Re
         _ => return refuse(format!("destination {} is not an existing folder", dest_dir.display())),
     }
 
-    // Each source: a real directory, not a reparse point; and the target
-    // `dest\<name>` must not be a reparse point if it already exists.
+    // Each source: a plain folder or plain file, not a reparse point (link,
+    // junction, cloud placeholder); the target `dest\<name>` must not be a
+    // reparse point and, if it exists, must be of the same kind.
+    let mut classified: Vec<Source> = Vec::with_capacity(sources.len());
     for src in sources {
         let meta = match fs::symlink_metadata(src) {
             Ok(m) => m,
             Err(e) => return refuse(format!("cannot inspect {}: {e}", src.display())),
         };
-        if !meta.is_dir() || has_reparse_attribute(&meta) {
-            return refuse(format!("{} is not a plain folder (link or file)", src.display()));
+        if has_reparse_attribute(&meta) {
+            return refuse(format!("{} is a link or reparse point", src.display()));
         }
-        let Some(name) = src.file_name() else {
-            return refuse(format!("{} has no folder name", src.display()));
+        let kind = if meta.is_dir() {
+            SourceKind::Folder
+        } else if meta.is_file() {
+            SourceKind::File
+        } else {
+            return refuse(format!("{} is neither a folder nor a file", src.display()));
         };
-        match fs::symlink_metadata(dest_dir.join(name)) {
+        let Some(name) = src.file_name() else {
+            return refuse(format!("{} has no name", src.display()));
+        };
+        let target = dest_dir.join(name);
+        match fs::symlink_metadata(&target) {
             Ok(m) if has_reparse_attribute(&m) => {
-                return refuse(format!("{} already exists as a link", dest_dir.join(name).display()));
+                return refuse(format!("{} already exists as a link", target.display()));
             }
-            Ok(m) if !m.is_dir() => {
-                return refuse(format!("{} already exists and is not a folder", dest_dir.join(name).display()));
+            Ok(m) if m.is_dir() != (kind == SourceKind::Folder) => {
+                return refuse(format!("{} already exists as a different kind (file vs folder)", target.display()));
             }
             _ => {}
         }
+        classified.push(Source { path: src.clone(), kind });
     }
 
     let source_ids: Vec<(&PathBuf, FileIdentity)> =
@@ -191,8 +205,10 @@ pub fn check_sources_and_destination(sources: &[PathBuf], dest_dir: &Path) -> Re
         }
         // The folder the paste would merge into must not be an ancestor of the
         // source (cut T/a/b/a, paste into T: target T/a contains the source);
-        // the move would eat its own source.
-        if let Some(name) = src.file_name() {
+        // the move would eat its own source. An existing target of a file
+        // source is a file (checked above), which cannot be an ancestor.
+        let is_folder = classified.iter().any(|c| &c.path == *src && c.kind == SourceKind::Folder);
+        if let Some(name) = src.file_name().filter(|_| is_folder) {
             let target = dest_dir.join(name);
             if fs::symlink_metadata(&target).is_ok() {
                 let target_id = identity_of_path(&target)?;
@@ -217,5 +233,5 @@ pub fn check_sources_and_destination(sources: &[PathBuf], dest_dir: &Path) -> Re
             }
         }
     }
-    Ok(())
+    Ok(classified)
 }

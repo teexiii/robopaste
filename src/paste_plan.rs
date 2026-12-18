@@ -3,7 +3,7 @@
 //! This is the lexical safety layer. `path_safety` (filesystem identities) is
 //! the other layer; both must agree before robocopy is allowed to run, because
 //! `/MOVE` deletes sources and a destination inside the source recurses
-//! without end.
+//! without end. `path_safety` also classifies each source as folder or file.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -14,18 +14,60 @@ pub enum PasteMode {
     Move,
 }
 
-/// One robocopy invocation: `src` is copied into `dest` (= dest dir + source name).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Job {
-    pub src: PathBuf,
-    pub dest: PathBuf,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    Folder,
+    File,
 }
+
+/// One clipboard entry with its kind, as classified by `path_safety`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Source {
+    pub path: PathBuf,
+    pub kind: SourceKind,
+}
+
+impl Source {
+    pub fn folder(path: impl Into<PathBuf>) -> Source {
+        Source { path: path.into(), kind: SourceKind::Folder }
+    }
+
+    pub fn file(path: impl Into<PathBuf>) -> Source {
+        Source { path: path.into(), kind: SourceKind::File }
+    }
+}
+
+/// One robocopy invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Job {
+    /// Whole tree: `src` is copied into `dest` (= dest dir + folder name).
+    Folder { src: PathBuf, dest: PathBuf },
+    /// Top-level files `names` of `src_dir` copied into `dest_dir` (no recursion).
+    Files { src_dir: PathBuf, dest_dir: PathBuf, names: Vec<OsString> },
+}
+
+impl Job {
+    /// Short text for the failure summary in the runner console.
+    pub fn label(&self) -> String {
+        match self {
+            Job::Folder { src, .. } => src.display().to_string(),
+            Job::Files { src_dir, names, .. } => format!("{} file(s) from {}", names.len(), src_dir.display()),
+        }
+    }
+}
+
+/// Upper bound on the summed file-name length of one `Job::Files`, so a large
+/// selection is split into several robocopy calls instead of overflowing the
+/// 32767-character command line.
+pub const MAX_FILE_NAMES_CHARS: usize = 8000;
 
 /// Why a paste is handed back to Explorer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     NoSources,
-    /// A source is a drive root or otherwise has no folder name.
+    /// Only files on the clipboard: Explorer's own copy is fine for those.
+    NoFolder,
+    /// A source is a drive root or otherwise has no name (or a file no parent).
     NoFileName,
     /// A `\\?\` path was supplied; robocopy rejects those (error 53).
     VerbatimPath,
@@ -44,18 +86,25 @@ pub enum PasteDecision {
 }
 
 /// Decide whether robopaste may take over this paste. One bad source hands the
-/// whole paste back to Explorer.
-pub fn plan_paste(sources: &[PathBuf], dest_dir: &Path, _mode: PasteMode) -> PasteDecision {
+/// whole paste back to Explorer. At least one folder is required; files ride
+/// along, grouped per parent folder into `Job::Files` after the folder jobs.
+pub fn plan_paste(sources: &[Source], dest_dir: &Path, _mode: PasteMode) -> PasteDecision {
     if sources.is_empty() {
         return PasteDecision::PassThrough(Reason::NoSources);
     }
-    if is_verbatim(dest_dir) || sources.iter().any(|s| is_verbatim(s)) {
+    if !sources.iter().any(|s| s.kind == SourceKind::Folder) {
+        return PasteDecision::PassThrough(Reason::NoFolder);
+    }
+    if is_verbatim(dest_dir) || sources.iter().any(|s| is_verbatim(&s.path)) {
         return PasteDecision::PassThrough(Reason::VerbatimPath);
     }
     let dest_parts = normalize(dest_dir);
     let mut jobs: Vec<Job> = Vec::with_capacity(sources.len());
+    // Files grouped by parent folder: (normalized parent, parent as given, names).
+    let mut file_groups: Vec<(Vec<String>, PathBuf, Vec<OsString>)> = Vec::new();
     let mut seen_names: Vec<String> = Vec::new();
-    for src in sources {
+    for source in sources {
+        let src = &source.path;
         let Some(name) = src.file_name() else {
             return PasteDecision::PassThrough(Reason::NoFileName);
         };
@@ -73,24 +122,77 @@ pub fn plan_paste(sources: &[PathBuf], dest_dir: &Path, _mode: PasteMode) -> Pas
             return PasteDecision::PassThrough(Reason::DuplicateName);
         }
         seen_names.push(key);
-        jobs.push(Job { src: src.clone(), dest });
+        match source.kind {
+            SourceKind::Folder => jobs.push(Job::Folder { src: src.clone(), dest }),
+            SourceKind::File => {
+                let Some(parent) = src.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                    return PasteDecision::PassThrough(Reason::NoFileName);
+                };
+                let parent_parts = normalize(parent);
+                match file_groups.iter_mut().find(|(k, _, _)| *k == parent_parts) {
+                    Some((_, _, names)) => names.push(name.to_os_string()),
+                    None => file_groups.push((parent_parts, parent.to_path_buf(), vec![name.to_os_string()])),
+                }
+            }
+        }
+    }
+    for (_, src_dir, names) in file_groups {
+        for chunk in chunk_names(names) {
+            jobs.push(Job::Files { src_dir: src_dir.clone(), dest_dir: dest_dir.to_path_buf(), names: chunk });
+        }
     }
     PasteDecision::Run(jobs)
 }
 
+/// Splits names into runs whose summed length (plus quotes and a space each)
+/// stays under `MAX_FILE_NAMES_CHARS`; a single over-long name gets its own run.
+fn chunk_names(names: Vec<OsString>) -> Vec<Vec<OsString>> {
+    let mut chunks: Vec<Vec<OsString>> = Vec::new();
+    let mut current: Vec<OsString> = Vec::new();
+    let mut used = 0;
+    for name in names {
+        let cost = name.len() + 3;
+        if !current.is_empty() && used + cost > MAX_FILE_NAMES_CHARS {
+            chunks.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        used += cost;
+        current.push(name);
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 /// Robocopy arguments for one job. Hard-coded flags; `/XJ` always accompanies
-/// `/MOVE` so a junction inside the source is skipped instead of followed
-/// (a followed junction would be emptied by the move).
+/// a move so a junction or symlink is skipped instead of followed (a followed
+/// junction would be emptied by the move). A folder job recurses (`/E`) and
+/// moves with `/MOVE`; a file job names its files as filters, does not recurse
+/// and moves with `/MOV` (files only, the source folder stays).
 pub fn robocopy_args(job: &Job, mode: PasteMode) -> Vec<OsString> {
-    let mut args: Vec<OsString> = vec![
-        without_trailing_separator(&job.src).into_os_string(),
-        without_trailing_separator(&job.dest).into_os_string(),
-    ];
-    for flag in ["/E", "/R:0", "/W:0", "/IT", "/MT:16"] {
+    let mut args: Vec<OsString> = Vec::new();
+    let recursive = match job {
+        Job::Folder { src, dest } => {
+            args.push(without_trailing_separator(src).into_os_string());
+            args.push(without_trailing_separator(dest).into_os_string());
+            true
+        }
+        Job::Files { src_dir, dest_dir, names } => {
+            args.push(without_trailing_separator(src_dir).into_os_string());
+            args.push(without_trailing_separator(dest_dir).into_os_string());
+            args.extend(names.iter().cloned());
+            false
+        }
+    };
+    if recursive {
+        args.push("/E".into());
+    }
+    for flag in ["/R:0", "/W:0", "/IT", "/MT:16"] {
         args.push(flag.into());
     }
     if mode == PasteMode::Move {
-        args.push("/MOVE".into());
+        args.push(if recursive { "/MOVE" } else { "/MOV" }.into());
         args.push("/XJ".into());
     }
     args
@@ -146,8 +248,12 @@ mod tests {
     }
 
     fn run(srcs: &[&str], dest: &str) -> PasteDecision {
-        let v: Vec<PathBuf> = srcs.iter().map(|s| p(s)).collect();
+        let v: Vec<Source> = srcs.iter().map(|s| Source::folder(*s)).collect();
         plan_paste(&v, Path::new(dest), PasteMode::Copy)
+    }
+
+    fn folder_job(src: &str, dest: &str) -> Job {
+        Job::Folder { src: p(src), dest: p(dest) }
     }
 
     fn args_text(job: &Job, mode: PasteMode) -> Vec<String> {
@@ -157,14 +263,14 @@ mod tests {
     #[test]
     fn copy_into_other_folder_makes_one_job_without_move_flags() {
         let PasteDecision::Run(jobs) = run(&[r"C:\a\F"], r"D:\x") else { panic!("expected Run") };
-        assert_eq!(jobs, vec![Job { src: p(r"C:\a\F"), dest: p(r"D:\x\F") }]);
+        assert_eq!(jobs, vec![folder_job(r"C:\a\F", r"D:\x\F")]);
         let a = args_text(&jobs[0], PasteMode::Copy);
         assert_eq!(a, [r"C:\a\F", r"D:\x\F", "/E", "/R:0", "/W:0", "/IT", "/MT:16"]);
     }
 
     #[test]
     fn move_adds_move_and_xj_and_copy_has_neither() {
-        let job = Job { src: p(r"C:\a\F"), dest: p(r"D:\x\F") };
+        let job = folder_job(r"C:\a\F", r"D:\x\F");
         let m = args_text(&job, PasteMode::Move);
         assert_eq!(&m[m.len() - 2..], ["/MOVE", "/XJ"]);
         let c = args_text(&job, PasteMode::Copy);
@@ -173,7 +279,7 @@ mod tests {
 
     #[test]
     fn trailing_separators_are_not_passed_to_robocopy() {
-        let job = Job { src: p(r"C:\a\F\"), dest: p(r"D:\x\F\") };
+        let job = folder_job(r"C:\a\F\", r"D:\x\F\");
         let a = args_text(&job, PasteMode::Copy);
         assert_eq!(&a[..2], [r"C:\a\F", r"D:\x\F"]);
     }
@@ -240,6 +346,80 @@ mod tests {
         let PasteDecision::Run(jobs) = run(&[r"C:\a\F", r"C:\b\G"], r"D:\x") else { panic!("expected Run") };
         assert_eq!(jobs.len(), 2);
         assert_eq!(run(&[], r"D:\x"), PasteDecision::PassThrough(Reason::NoSources));
+    }
+
+    fn mixed(srcs: &[Source], dest: &str) -> PasteDecision {
+        plan_paste(srcs, Path::new(dest), PasteMode::Copy)
+    }
+
+    #[test]
+    fn files_next_to_a_folder_become_one_file_job_per_parent_after_the_folders() {
+        let srcs = [
+            Source::file(r"C:\dl\a.iso"),
+            Source::folder(r"C:\dl\F"),
+            Source::file(r"C:\dl\b.zip"),
+            Source::file(r"C:\other\c.txt"),
+        ];
+        let PasteDecision::Run(jobs) = mixed(&srcs, r"D:\bk") else { panic!("expected Run") };
+        assert_eq!(
+            jobs,
+            vec![
+                folder_job(r"C:\dl\F", r"D:\bk\F"),
+                Job::Files { src_dir: p(r"C:\dl"), dest_dir: p(r"D:\bk"), names: vec!["a.iso".into(), "b.zip".into()] },
+                Job::Files { src_dir: p(r"C:\other"), dest_dir: p(r"D:\bk"), names: vec!["c.txt".into()] },
+            ]
+        );
+    }
+
+    #[test]
+    fn file_job_args_name_the_files_do_not_recurse_and_move_with_mov() {
+        let job = Job::Files { src_dir: p(r"C:\dl\"), dest_dir: p(r"D:\bk"), names: vec!["a b.iso".into()] };
+        let c = args_text(&job, PasteMode::Copy);
+        assert_eq!(c, [r"C:\dl", r"D:\bk", "a b.iso", "/R:0", "/W:0", "/IT", "/MT:16"]);
+        let m = args_text(&job, PasteMode::Move);
+        assert_eq!(&m[m.len() - 2..], ["/MOV", "/XJ"]);
+        assert!(!m.iter().any(|a| a == "/MOVE" || a == "/E"));
+    }
+
+    #[test]
+    fn only_files_on_the_clipboard_is_handed_back() {
+        let srcs = [Source::file(r"C:\dl\a.iso")];
+        assert_eq!(mixed(&srcs, r"D:\bk"), PasteDecision::PassThrough(Reason::NoFolder));
+    }
+
+    #[test]
+    fn a_file_pasted_into_its_own_parent_hands_back_the_whole_paste() {
+        let srcs = [Source::folder(r"C:\x\F"), Source::file(r"C:\dl\a.iso")];
+        assert_eq!(mixed(&srcs, r"C:\dl"), PasteDecision::PassThrough(Reason::IntoOwnParent));
+    }
+
+    #[test]
+    fn a_file_and_a_folder_with_the_same_name_are_handed_back() {
+        let srcs = [Source::folder(r"C:\a\x"), Source::file(r"C:\b\X")];
+        assert_eq!(mixed(&srcs, r"D:\bk"), PasteDecision::PassThrough(Reason::DuplicateName));
+    }
+
+    #[test]
+    fn many_files_are_split_into_jobs_under_the_name_budget() {
+        let mut srcs = vec![Source::folder(r"C:\dl\F")];
+        let name_len = 200;
+        let count = 100;
+        for i in 0..count {
+            srcs.push(Source::file(format!(r"C:\dl\{:0>width$}", i, width = name_len)));
+        }
+        let PasteDecision::Run(jobs) = mixed(&srcs, r"D:\bk") else { panic!("expected Run") };
+        let file_jobs: Vec<&Vec<OsString>> = jobs
+            .iter()
+            .filter_map(|j| match j {
+                Job::Files { names, .. } => Some(names),
+                Job::Folder { .. } => None,
+            })
+            .collect();
+        assert!(file_jobs.len() > 1);
+        assert_eq!(file_jobs.iter().map(|n| n.len()).sum::<usize>(), count);
+        for names in file_jobs {
+            assert!(names.iter().map(|n| n.len() + 3).sum::<usize>() <= MAX_FILE_NAMES_CHARS);
+        }
     }
 
     #[test]

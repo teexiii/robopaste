@@ -20,7 +20,7 @@ Want the same workflow? [**Get AgentKit Engineer with 50% off**](https://agentki
 
 ---
 
-**Ctrl+C / Ctrl+X then Ctrl+V a folder in Windows Explorer, and it is copied or moved by `robocopy` instead of Explorer's own copy engine.** A small Rust tray app for Windows 11: no DLL injected into Explorer, no file associations touched, exit the app and stock paste is back.
+**Ctrl+C / Ctrl+X then Ctrl+V a folder (or folders mixed with files) in Windows Explorer, and it is copied or moved by `robocopy` instead of Explorer's own copy engine.** A small Rust tray app for Windows 11: no DLL injected into Explorer, no file associations touched, exit the app and stock paste is back.
 
 ## Why
 
@@ -30,14 +30,16 @@ Explorer's folder copy is slow on trees with many small files, stops and asks on
 
 ---
 
-Ứng dụng khay hệ thống (tray) cho Windows 11, viết bằng Rust. Khi bạn bấm Ctrl+V trong danh sách tệp của Explorer (hoặc trên Desktop) và clipboard chỉ chứa thư mục, robopaste chặn phím và chạy `robocopy` trong một cửa sổ console riêng thay cho bản dán mặc định của Explorer:
+Ứng dụng khay hệ thống (tray) cho Windows 11, viết bằng Rust. Khi bạn bấm Ctrl+V trong danh sách tệp của Explorer (hoặc trên Desktop) và clipboard có ít nhất một thư mục, robopaste chặn phím và chạy `robocopy` trong một cửa sổ console riêng thay cho bản dán mặc định của Explorer. Mỗi thư mục là một lệnh; các tệp đi kèm (chọn lẫn tệp và thư mục, ví dụ Ctrl+A trong Downloads) được gom theo thư mục cha thành một lệnh, không đệ quy:
 
 ```
-robocopy "<nguồn>" "<đích>\<tên thư mục>" /E /R:0 /W:0 /IT /MT:16              (sao chép)
-robocopy "<nguồn>" "<đích>\<tên thư mục>" /E /R:0 /W:0 /IT /MT:16 /MOVE /XJ    (cắt)
+robocopy "<nguồn>" "<đích>\<tên thư mục>" /E /R:0 /W:0 /IT /MT:16              (thư mục, sao chép)
+robocopy "<nguồn>" "<đích>\<tên thư mục>" /E /R:0 /W:0 /IT /MT:16 /MOVE /XJ    (thư mục, cắt)
+robocopy "<thư mục cha>" "<đích>" "<tệp 1>" "<tệp 2>" ... /R:0 /W:0 /IT /MT:16          (tệp, sao chép)
+robocopy "<thư mục cha>" "<đích>" "<tệp 1>" "<tệp 2>" ... /R:0 /W:0 /IT /MT:16 /MOV /XJ (tệp, cắt)
 ```
 
-Nhiều thư mục được chạy lần lượt trong cùng một console. Console tự đóng khi mọi mã thoát nhỏ hơn 8; nếu có lỗi (mã thoát từ 8 trở lên) console giữ nguyên kèm bản tóm tắt.
+Rất nhiều tệp được chia thành vài lệnh để không vượt giới hạn độ dài dòng lệnh. Các lệnh chạy lần lượt trong cùng một console. Console tự đóng khi mọi mã thoát nhỏ hơn 8; nếu có lỗi (mã thoát từ 8 trở lên) console giữ nguyên kèm bản tóm tắt.
 
 ## Build
 
@@ -84,11 +86,12 @@ Chế độ phụ: `robopaste.exe --where` (đợi 3 giây rồi in thư mục c
 robopaste trả phím lại cho Explorer khi:
 
 - đang đổi tên (F2), gõ vào thanh địa chỉ, ô tìm kiếm hay ngăn điều hướng bên trái;
-- clipboard có bất kỳ tệp nào (không chỉ thư mục);
+- clipboard chỉ có tệp, không có thư mục nào (Explorer chép tệp lẻ đủ tốt);
+- một tệp trùng tên với thư mục đã có ở đích (hoặc ngược lại);
 - đích là thư mục ảo (This PC, Library, tệp zip, kết quả tìm kiếm);
 - dán vào chính thư mục cha của nguồn (Explorer tạo "tên - Copy");
 - đích là chính nguồn hoặc nằm bên trong nguồn, kể cả khi đi qua junction, symlink, ổ `subst` hay ổ mạng (so sánh bằng danh tính tệp, không chỉ chuỗi đường dẫn);
-- nguồn là junction hoặc symlink, hoặc `đích\tên` đã tồn tại và là liên kết;
+- nguồn là junction, symlink hay tệp có reparse point (ví dụ tệp OneDrive chỉ có trên mạng), hoặc `đích\tên` đã tồn tại và là liên kết;
 - không kiểm tra được an toàn (lỗi bất kỳ thì nhường cho Explorer);
 - các cửa sổ khác (Notepad, trình duyệt, terminal) và tổ hợp Ctrl+Shift+V.
 
@@ -101,7 +104,8 @@ Trong thẻ Explorer nhiều tab, thư mục đích là thư mục của tab đa
 - Không có hoàn tác. Cắt trong cùng một ổ là sao chép rồi xóa, chậm hơn đổi tên của Explorer.
 - Khi cắt, junction và symlink (kể cả symlink tệp) bên trong thư mục được bỏ qua (`/XJ`): chúng ở lại nguồn cùng các thư mục chứa chúng, nên thư mục nguồn không bị xóa hẳn (mã thoát 1, console tự đóng). Khi sao chép thì junction được đi theo và nội dung được nhân đôi; junction trỏ ngược lên thư mục cha sẽ lặp tới giới hạn độ dài đường dẫn (mã thoát 9, console giữ lại).
 - Cắt vào cây thư mục giống hệt đã có ở đích thì nguồn được giữ nguyên.
-- Gộp thư mục có thể ghi đè tệp đích mới hơn bằng tệp nguồn cũ hơn.
+- Gộp thư mục có thể ghi đè tệp đích mới hơn bằng tệp nguồn cũ hơn. Tệp trùng tên đã có ở đích cũng bị ghi đè khi khác nhau, không hỏi như Explorer.
+- Chọn hàng nghìn mục cùng lúc có thể vượt giới hạn dòng lệnh khi khởi chạy console; khi đó Explorer tự dán như thường.
 - Cùng một thư mục máy chủ được chia sẻ dưới hai tên share khác nhau thì không nhận ra là một. Một junction nằm sâu trong thư mục đích đã có sẵn mà trỏ ngược vào nguồn cũng không bị phát hiện.
 - Mục đã cắt vẫn mờ trong Explorer đến khi làm mới.
 - Exe chưa ký nhưng cài hook bàn phím toàn cục nên một số phần mềm diệt virus có thể cảnh báo. robopaste chỉ xem phím V và trạng thái Ctrl/Shift/Alt/Win, không ghi lại phím nào.

@@ -4,7 +4,6 @@
 //!
 //! Fail closed: any error while checking means "give the paste back to Explorer".
 
-use std::fs;
 use std::mem::size_of;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -127,8 +126,9 @@ fn handle(req: &PasteRequest) {
     }
 }
 
-/// Steps: destination (before any blocking source I/O), clipboard, folders
-/// only, safety gate, plan, freshness and destination re-check, launch.
+/// Steps: destination (before any blocking source I/O), clipboard, safety gate
+/// (also classifies folder/file), plan (needs at least one folder), freshness
+/// and destination re-check, launch.
 fn decide_and_launch(req: &PasteRequest, bypass_at_start: u32) -> Outcome {
     let hwnd = HWND(req.foreground as *mut _);
     let Some(dest) = resolve_destination(hwnd) else { return Outcome::PassThrough };
@@ -137,18 +137,12 @@ fn decide_and_launch(req: &PasteRequest, bypass_at_start: u32) -> Outcome {
     if clip.paths.is_empty() {
         return Outcome::PassThrough;
     }
-    // Every clipboard entry must be a real directory; any file hands back to Explorer.
-    for p in &clip.paths {
-        match fs::symlink_metadata(p) {
-            Ok(m) if m.is_dir() => {}
-            _ => return Outcome::PassThrough,
-        }
-    }
-    if check_sources_and_destination(&clip.paths, &dest).is_err() {
+    let Ok(sources) = check_sources_and_destination(&clip.paths, &dest) else {
         return Outcome::PassThrough;
-    }
-    // Lexical second layer on the original (never resolved) paths.
-    if !matches!(plan_paste(&clip.paths, &dest, clip.mode), PasteDecision::Run(_)) {
+    };
+    // Lexical second layer on the original (never resolved) paths. Only files
+    // on the clipboard (no folder) also hands back to Explorer here.
+    if !matches!(plan_paste(&sources, &dest, clip.mode), PasteDecision::Run(_)) {
         return Outcome::PassThrough;
     }
     // Explorer handled this paste already (busy bypass): do not also launch.

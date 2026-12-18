@@ -6,11 +6,14 @@ use std::fs;
 use std::path::PathBuf;
 
 use common::{make_junction, Scratch};
-use robopaste::paste_plan::PasteMode;
+use robopaste::paste_plan::{PasteMode, Source};
 use robopaste::robocopy_runner::{execute, run_jobs, RunArgs};
 
+/// Classifies like the gate does (a missing path counts as a folder) and runs.
 fn run(sources: &[PathBuf], dest: &PathBuf, mode: PasteMode) -> robopaste::robocopy_runner::RunSummary {
-    run_jobs(sources, dest, mode, &mut std::io::sink())
+    let classified: Vec<Source> =
+        sources.iter().map(|p| if p.is_file() { Source::file(p) } else { Source::folder(p) }).collect();
+    run_jobs(&classified, dest, mode, &mut std::io::sink())
 }
 
 fn read(p: PathBuf) -> String {
@@ -147,4 +150,71 @@ fn run_entry_logic_refuses_destination_inside_source_without_running_robocopy() 
     assert!(!text.contains("robocopy "), "robocopy must not run: {text}");
     assert_eq!(read(src.join("a.txt")), "A");
     assert!(fs::read_dir(&dest).unwrap().next().is_none());
+}
+
+#[test]
+fn mixed_copy_places_folders_and_top_level_files_and_leaves_sources() {
+    let s = Scratch::new("mixcopy");
+    let f = s.dir("dl/F");
+    s.file("dl/F/in.txt", "in");
+    let a = s.file("dl/a b.iso", "A");
+    let b = s.file("dl/b.zip", "B");
+    s.file("dl/not selected.txt", "N");
+    s.file("dl/sub/a b.iso", "deep");
+    let dest = s.dir("dst");
+    let r = run(&[f, a.clone(), b], &dest, PasteMode::Copy);
+    assert!(!r.any_failed(), "{:?}", r.results);
+    assert_eq!(r.results.len(), 2);
+    assert_eq!(read(dest.join("F/in.txt")), "in");
+    assert_eq!(read(dest.join("a b.iso")), "A");
+    assert_eq!(read(dest.join("b.zip")), "B");
+    assert!(!dest.join("not selected.txt").exists());
+    assert!(!dest.join("sub").exists());
+    assert!(a.exists());
+}
+
+#[test]
+fn mixed_move_moves_only_the_selected_files_and_keeps_the_parent() {
+    let s = Scratch::new("mixmove");
+    let f = s.dir("dl/F");
+    s.file("dl/F/in.txt", "in");
+    let a = s.file("dl/a.iso", "A");
+    let keep = s.file("dl/keep.txt", "K");
+    let dest = s.dir("dst");
+    let r = run(&[f.clone(), a.clone()], &dest, PasteMode::Move);
+    assert!(!r.any_failed(), "{:?}", r.results);
+    assert_eq!(read(dest.join("F/in.txt")), "in");
+    assert_eq!(read(dest.join("a.iso")), "A");
+    assert!(!f.exists());
+    assert!(!a.exists());
+    assert_eq!(read(keep), "K");
+    assert!(s.0.join("dl").is_dir());
+}
+
+#[test]
+fn execute_moves_a_mixed_selection_through_the_gate() {
+    let s = Scratch::new("mixexec");
+    let f = s.dir("dl/F");
+    s.file("dl/F/in.txt", "in");
+    let a = s.file("dl/a.iso", "A");
+    let dest = s.dir("dst");
+    let args = RunArgs { mode: PasteMode::Move, dest: dest.clone(), sources: vec![f.clone(), a.clone()] };
+    let mut out: Vec<u8> = Vec::new();
+    assert!(!execute(&args, &mut out), "{}", String::from_utf8_lossy(&out));
+    assert_eq!(read(dest.join("F/in.txt")), "in");
+    assert_eq!(read(dest.join("a.iso")), "A");
+    assert!(!f.exists() && !a.exists());
+}
+
+#[test]
+fn execute_refuses_a_files_only_selection_without_running_robocopy() {
+    let s = Scratch::new("filesonly");
+    let a = s.file("dl/a.iso", "A");
+    let dest = s.dir("dst");
+    let args = RunArgs { mode: PasteMode::Move, dest: dest.clone(), sources: vec![a.clone()] };
+    let mut out: Vec<u8> = Vec::new();
+    assert!(execute(&args, &mut out));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("NoFolder"), "{text}");
+    assert!(a.exists());
 }

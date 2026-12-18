@@ -1,4 +1,5 @@
-//! `--run` mode: runs robocopy for each source in its own console and keeps
+//! `--run` mode: runs robocopy for each job (one per folder, one per group of
+//! files sharing a parent) in its own console and keeps
 //! the console open only when something failed. The tray process launches this
 //! as a detached child so a long copy never blocks the keyboard hook.
 
@@ -13,7 +14,7 @@ use windows::core::PCWSTR;
 use windows::Win32::System::Console::{AllocConsole, SetConsoleTitleW};
 
 use crate::path_safety::check_sources_and_destination;
-use crate::paste_plan::{exit_code_is_failure, plan_paste, robocopy_args, Job, PasteDecision, PasteMode};
+use crate::paste_plan::{exit_code_is_failure, plan_paste, robocopy_args, Job, PasteDecision, PasteMode, Source};
 
 /// The console opened by `--run` (`CONOUT$`, `CONIN$`). When set, robocopy
 /// children get these as stdio instead of inherited std handles, which may be
@@ -61,11 +62,11 @@ fn robocopy_exe() -> PathBuf {
     Path::new(&root).join("System32").join("robocopy.exe")
 }
 
-/// Runs robocopy for each source in turn. No console code in here, so tests
+/// Runs robocopy for each job in turn. No console code in here, so tests
 /// can call it directly. Continues with the next job after a failure.
-/// Applies the lexical layer (`plan_paste`); the Win32 gate is applied by the
-/// caller (`execute`, or the paste worker).
-pub fn run_jobs(sources: &[PathBuf], dest_dir: &Path, mode: PasteMode, out: &mut dyn Write) -> RunSummary {
+/// Applies the lexical layer (`plan_paste`); the Win32 gate, which also
+/// classifies the sources, is applied by the caller (`execute`).
+pub fn run_jobs(sources: &[Source], dest_dir: &Path, mode: PasteMode, out: &mut dyn Write) -> RunSummary {
     let jobs = match plan_paste(sources, dest_dir, mode) {
         PasteDecision::Run(jobs) => jobs,
         PasteDecision::PassThrough(reason) => {
@@ -119,7 +120,7 @@ pub fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
     }
     let dest = dest.ok_or("missing --dest")?;
     if sources.is_empty() {
-        return Err("no source folders given".into());
+        return Err("no sources given".into());
     }
     Ok(RunArgs { mode, dest, sources })
 }
@@ -127,16 +128,19 @@ pub fn parse_run_args(args: &[OsString]) -> Result<RunArgs, String> {
 /// Everything `--run` does except console handling: gate, lexical plan, run,
 /// report. Returns true when something failed or was refused.
 pub fn execute(args: &RunArgs, out: &mut dyn Write) -> bool {
-    if let Err(refusal) = check_sources_and_destination(&args.sources, &args.dest) {
-        let _ = writeln!(out, "robopaste refused to run robocopy: {refusal}");
-        return true;
-    }
-    let summary = run_jobs(&args.sources, &args.dest, args.mode, out);
+    let sources = match check_sources_and_destination(&args.sources, &args.dest) {
+        Ok(sources) => sources,
+        Err(refusal) => {
+            let _ = writeln!(out, "robopaste refused to run robocopy: {refusal}");
+            return true;
+        }
+    };
+    let summary = run_jobs(&sources, &args.dest, args.mode, out);
     if summary.any_failed() {
         let _ = writeln!(out, "\nSome jobs failed:");
         for (job, code) in &summary.results {
             let state = if exit_code_is_failure(*code) { "FAILED" } else { "ok" };
-            let _ = writeln!(out, "  [{state}] exit {code}: {}", job.src.display());
+            let _ = writeln!(out, "  [{state}] exit {code}: {}", job.label());
         }
         return true;
     }
